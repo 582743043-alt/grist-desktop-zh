@@ -12,7 +12,8 @@ Grist Desktop 界面汉化补丁  —  一键应用
     2. 写入中文语言包 core/assets/locales/zh_Hans.client.json
     3. 汉化菜单栏 core/_build/ext/app/electron/AppMenu.js
     4. 修正 GRIST_HOST 默认值为 127.0.0.1（否则部分机器 IPv6 下窗口黑屏）
-    5. 所有被修改的文件都留有 .orig 备份，可随时还原
+    5. 修正启动路径依赖（解包后 main.js 用 cwd 拼模块路径，双击会黑屏；改为 app.getAppPath()）
+    6. 被修改的原文件备份到 <安装目录>/_zh_backup，不会留在语言目录里
 
 适用: Grist Desktop v0.3.x（已在 v0.3.18 验证）；新版若结构变化，脚本会跳过找不到的部分并提示。
 """
@@ -28,6 +29,7 @@ import sys
 LOCALE_REL = os.path.join('core', 'assets', 'locales')
 MENU_REL = os.path.join('core', '_build', 'ext', 'app', 'electron', 'AppMenu.js')
 CONFIG_REL = os.path.join('core', '_build', 'ext', 'app', 'electron', 'config.js')
+MAIN_REL = os.path.join('core', '_build', 'ext', 'app', 'electron', 'main.js')
 
 # 菜单栏 label 的英文 → 中文
 MENU_LABELS = {
@@ -116,9 +118,47 @@ def extract_asar(asar_path, out_dir):
     return count[0]
 
 
+APP_ROOT = ''
+BACKUP_ROOT = ''
+
+
 def backup(path):
-    if os.path.isfile(path) and not os.path.isfile(path + '.orig'):
-        shutil.copy2(path, path + '.orig')
+    """备份原文件。
+
+    不能备份成同目录的 xxx.orig：Grist 服务端启动时会把语言目录里每个文件都当成
+    语言资源解析（zh_Hans.client.json.orig 会被读成 zh-Hans/client，覆盖掉新写的
+    中文），所以统一放到 _zh_backup 下。
+    """
+    if not os.path.isfile(path):
+        return ''
+    if BACKUP_ROOT:
+        dst = os.path.join(BACKUP_ROOT, os.path.relpath(path, APP_ROOT))
+    else:
+        dst = path + '.orig'
+    if os.path.isfile(dst):
+        return dst
+    folder = os.path.dirname(dst)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    shutil.copy2(path, dst)
+    return dst
+
+
+def migrate_orig(app_dir):
+    """把旧版脚本留在语言目录里的 *.orig 挪进 _zh_backup（否则会覆盖中文）。"""
+    moved = 0
+    for sub in ('assets', 'static'):
+        d = os.path.join(app_dir, 'core', sub, 'locales')
+        if not os.path.isdir(d):
+            continue
+        for name in os.listdir(d):
+            if not name.endswith('.orig'):
+                continue
+            dst = os.path.join(BACKUP_ROOT, 'core', sub, 'locales', name)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.move(os.path.join(d, name), dst)
+            moved += 1
+    return moved
 
 
 def deep_merge(en, zh):
@@ -137,19 +177,26 @@ def deep_merge(en, zh):
 
 
 def apply_locale(app_dir, repo_locale):
-    loc_dir = os.path.join(app_dir, LOCALE_REL)
-    en_path = os.path.join(loc_dir, 'en.client.json')
-    zh_path = os.path.join(loc_dir, 'zh_Hans.client.json')
-    if not os.path.isfile(en_path):
-        return 'SKIP 找不到 en.client.json'
-    en = json.load(open(en_path, encoding='utf-8'))
+    # 前端请求 /v/<hash>/locales/zh_Hans.client.json，由服务端从 core/assets/locales
+    # 合并后返回；部分版本前端也会直接取 core/static/locales。两处都写，谁被取用都不缺文案。
+    parts = []
     own = json.load(open(repo_locale, encoding='utf-8'))
-    merged = deep_merge(en, own)
-    backup(zh_path)
-    with open(zh_path, 'w', encoding='utf-8') as f:
-        json.dump(merged, f, ensure_ascii=False, indent=2)
-    n = sum(1 for _ in _leaves(merged))
-    return 'OK  写入 %d 条文案（en 全集 %d 条）' % (n, sum(1 for _ in _leaves(en)))
+    for sub in ('static', 'assets'):
+        loc_dir = os.path.join(app_dir, 'core', sub, 'locales')
+        if not os.path.isdir(loc_dir):
+            continue
+        en_path = os.path.join(loc_dir, 'en.client.json')
+        if not os.path.isfile(en_path):
+            parts.append('%s: SKIP 无 en.client.json' % sub)
+            continue
+        en = json.load(open(en_path, encoding='utf-8'))
+        merged = deep_merge(en, own)
+        zh_path = os.path.join(loc_dir, 'zh_Hans.client.json')
+        backup(zh_path)
+        with open(zh_path, 'w', encoding='utf-8') as f:
+            json.dump(merged, f, ensure_ascii=False, indent=2)
+        parts.append('%s %d 条' % (sub, sum(1 for _ in _leaves(merged))))
+    return 'OK  ' + ' / '.join(parts)
 
 
 def _leaves(node, prefix=''):
@@ -202,6 +249,22 @@ def apply_host(app_dir):
     return 'OK  已把 GRIST_HOST 默认值改为 127.0.0.1'
 
 
+def apply_cwd_fix(app_dir):
+    """解包后 Electron 以 exe 所在目录为 cwd；main.js 里用 process.cwd() 拼 NODE_PATH，
+    会指向不存在的目录导致模块加载失败（窗口黑屏/启动即退）。改成 app.getAppPath()
+    （解包后即 resources/app）后，双击 exe 就能正常启动。"""
+    path = os.path.join(app_dir, MAIN_REL)
+    if not os.path.isfile(path):
+        return 'SKIP 找不到 main.js（版本结构可能已变）'
+    text = open(path, encoding='utf-8').read()
+    if 'process.cwd()' not in text:
+        return 'SKIP 无需修改（已指向应用目录）'
+    backup(path)
+    text = text.replace('process.cwd()', 'electron.app.getAppPath()')
+    open(path, 'w', encoding='utf-8').write(text)
+    return 'OK  启动路径已改为应用目录，双击可启动'
+
+
 def main():
     ap = argparse.ArgumentParser(description='Grist Desktop 一键汉化')
     ap.add_argument('--dir', required=True, help='Grist Desktop 安装目录（含 Grist Desktop.exe 的那层）')
@@ -219,24 +282,32 @@ def main():
     asar = os.path.join(res, 'app.asar')
 
     if os.path.isdir(app):
-        log('1/4', 'resources/app 已存在，跳过解包')
+        log('1/5', 'resources/app 已存在，跳过解包')
     elif os.path.isfile(asar):
-        log('1/4', '解包 app.asar（首次汉化需要，约 10 秒）...')
+        log('1/5', '解包 app.asar（首次汉化需要，约 10 秒）...')
         n = extract_asar(asar, app)
         os.rename(asar, asar + '.bak')
-        log('1/4', '已解出 %d 个文件，原包改名 app.asar.bak' % n)
+        log('1/5', '已解出 %d 个文件，原包改名 app.asar.bak' % n)
         probe = os.path.join(app, 'core', 'assets', 'locales', 'en.client.json')
         if not os.path.isfile(probe):
             sys.exit('解包成功但没找到 core/assets/locales/en.client.json：版本结构可能变了，请把版本号反馈到仓库 Issue')
     else:
         sys.exit('在 %s 里找不到 resources/app.asar 或 resources/app，请确认 --dir 指向正确' % install)
 
-    log('2/4', '语言包: ' + apply_locale(app, repo_locale))
-    log('3/4', '菜单栏: ' + apply_menu(app))
-    log('4/4', ('主机配置: ' + apply_host(app)) if not args.no_host else '主机配置: 已跳过')
+    global APP_ROOT, BACKUP_ROOT
+    APP_ROOT = app
+    BACKUP_ROOT = os.path.join(app, '_zh_backup')
+    moved = migrate_orig(app)
+    if moved:
+        log('1/5', '已把 %d 个旧备份移出语言目录' % moved)
+
+    log('2/5', '语言包: ' + apply_locale(app, repo_locale))
+    log('3/5', '菜单栏: ' + apply_menu(app))
+    log('4/5', ('主机配置: ' + apply_host(app)) if not args.no_host else '主机配置: 已跳过')
+    log('5/5', '启动路径: ' + apply_cwd_fix(app))
     print()
     print('完成。重新启动 Grist Desktop 即可看到中文界面。')
-    print('还原方法：把同目录下的 *.orig 改回原文件名即可。')
+    print('还原方法：_zh_backup 里保留了原文件（按原相对路径存放），复制回去覆盖即可。')
 
 
 if __name__ == '__main__':

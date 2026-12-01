@@ -3,4 +3,5 @@ __pycache__/
 *.asar
 *.bak
 *.orig
+_zh_backup/
 .DS_Store
